@@ -26,6 +26,7 @@
 #include "stm32f4xx_conf.h"
 #include "mc_interface.h"
 #include "timeout.h"
+#include "ema.h"
 #include "utils_math.h"
 #include "utils_sys.h"
 #include "comm_can.h"
@@ -58,16 +59,20 @@ static volatile float decoded_level = 0.0;
 static volatile float read_voltage = 0.0;
 static volatile float decoded_level2 = 0.0;
 static volatile float read_voltage2 = 0.0;
-static volatile float adc1_override = 0.0;
-static volatile float adc2_override = 0.0;
 static volatile bool use_rx_tx_as_buttons = false;
 static volatile bool stop_now = true;
 static volatile bool is_running = false;
+static volatile bool range_ok = true;
+
+// LispBM Overrides
 static volatile int adc_detached = 0;
+static volatile float adc1_override = 0.0;
+static volatile float adc2_override = 0.0;
 static volatile bool buttons_detached = false;
 static volatile bool rev_override = false;
 static volatile bool cc_override = false;
-static volatile bool range_ok = true;
+static volatile float thr_override_dec = -1.0;
+static volatile float brake_override_dec = -1.0;
 
 void app_adc_configure(adc_config *conf) {
 	if (!buttons_detached && (((conf->buttons >> 0) & 1) || CTRL_USES_BUTTON(conf->ctrl_type))) {
@@ -156,6 +161,19 @@ void app_adc_cc_override(bool state) {
 	timeout_reset();
 }
 
+void app_adc_override_dec(float thr, float brake) {
+	if (thr > 1.0) {
+		thr = 1.0;
+	}
+
+	if (brake > 1.0) {
+		brake = 1.0;
+	}
+
+	thr_override_dec = thr;
+	brake_override_dec = brake;
+}
+
 bool app_adc_range_ok(void) {
 	return range_ok;
 }
@@ -186,25 +204,68 @@ static THD_FUNCTION(adc_thread, arg) {
 			ms_without_power = 0;
 		}
 
-		// Read the external ADC pin voltage
 		float pwr = ADC_VOLTS(ADC_IND_EXT);
+#ifdef ADC_IND_EXT2
+		float brake = ADC_VOLTS(ADC_IND_EXT2);
+#else
+		float brake = 0.0;
+#endif
+
+#ifdef HW_HAS_BRAKE_OVERRIDE
+		hw_brake_override(&brake);
+#endif
 
 		// Override pwr value, when used from LISP
 		if (adc_detached == 1 || adc_detached == 2) {
 			pwr = adc1_override;
 		}
 
-		// Read voltage and range check
-		static float read_filter = 0.0;
-		UTILS_LP_MOVING_AVG_APPROX(read_filter, pwr, FILTER_SAMPLES);
-
-		if (config.use_filter) {
-			read_voltage = read_filter;
-		} else {
-			read_voltage = pwr;
+		// Override brake value, when used from LISP
+		if (adc_detached == 1 || adc_detached == 3) {
+			brake = adc2_override;
 		}
 
+		{
+			static float filter = 0.0;
+			ema_step(&filter, pwr, ema_alpha_samples(FILTER_SAMPLES));
+
+			if (config.use_filter) {
+				pwr = filter;
+			}
+		}
+
+		read_voltage = pwr;
+
+		{
+			static float filter = 0.0;
+			ema_step(&filter, brake, ema_alpha_samples(FILTER_SAMPLES));
+
+			if (config.use_filter) {
+				brake = filter;
+			}
+		}
+
+		read_voltage2 = brake;
+
 		range_ok = read_voltage >= config.voltage_min && read_voltage <= config.voltage_max;
+
+		// Dual redundant throttle when enabled
+		if (config.redundant_throttle_diff > 0.001) {
+			float map_pwr = utils_map(pwr, config.voltage_start, config.voltage_end, 0.0, 1.0);
+			float map_brake = utils_map(brake, config.voltage2_start, config.voltage2_end, 0.0, 1.0);
+
+			if (config.voltage_inverted) {
+				map_pwr = 1.0 - map_pwr;
+			}
+
+			if (config.voltage2_inverted) {
+				map_brake = 1.0 - map_brake;
+			}
+
+			if (fabsf(map_pwr - map_brake) > config.redundant_throttle_diff) {
+				range_ok = false;
+			}
+		}
 
 		// Map the read voltage
 		switch (config.ctrl_type) {
@@ -229,14 +290,6 @@ static THD_FUNCTION(adc_thread, arg) {
 			break;
 		}
 
-		// Optionally apply a filter
-		static float pwr_filter = 0.0;
-		UTILS_LP_MOVING_AVG_APPROX(pwr_filter, pwr, FILTER_SAMPLES);
-
-		if (config.use_filter) {
-			pwr = pwr_filter;
-		}
-
 		// Truncate the read voltage
 		utils_truncate_number(&pwr, 0.0, 1.0);
 
@@ -245,33 +298,12 @@ static THD_FUNCTION(adc_thread, arg) {
 			pwr = 1.0 - pwr;
 		}
 
+		if (thr_override_dec > -0.1) {
+			pwr = thr_override_dec;
+			utils_truncate_number(&pwr, 0.0, 1.0);
+		}
+
 		decoded_level = pwr;
-
-		// Read the external ADC pin and convert the value to a voltage.
-#ifdef ADC_IND_EXT2
-		float brake = ADC_VOLTS(ADC_IND_EXT2);
-#else
-		float brake = 0.0;
-#endif
-
-#ifdef HW_HAS_BRAKE_OVERRIDE
-		hw_brake_override(&brake);
-#endif
-
-		// Override brake value, when used from LISP
-		if (adc_detached == 1 || adc_detached == 3) {
-			brake = adc2_override;
-		}
-
-		read_voltage2 = brake;
-
-		// Optionally apply a filter
-		static float filter_val_2 = 0.0;
-		UTILS_LP_MOVING_AVG_APPROX(filter_val_2, brake, FILTER_SAMPLES);
-
-		if (config.use_filter) {
-			brake = filter_val_2;
-		}
 
 		// Map and truncate the read voltage
 		brake = utils_map(brake, config.voltage2_start, config.voltage2_end, 0.0, 1.0);
@@ -280,6 +312,11 @@ static THD_FUNCTION(adc_thread, arg) {
 		// Optionally invert the read voltage
 		if (config.voltage2_inverted) {
 			brake = 1.0 - brake;
+		}
+
+		if (brake_override_dec > -0.1) {
+			brake = brake_override_dec;
+			utils_truncate_number(&brake, 0.0, 1.0);
 		}
 
 		decoded_level2 = brake;
@@ -385,10 +422,32 @@ static THD_FUNCTION(adc_thread, arg) {
 		// Apply throttle curve
 		pwr = utils_throttle_curve(pwr, config.throttle_exp, config.throttle_exp_brake, config.throttle_exp_mode);
 
+		bool coast_brake = false;
+		static bool was_coast_brake = false;
+		static bool pwr_last = 0.0;
+
+		// Coasting brake
+		if (config.ctrl_type == ADC_CTRL_TYPE_CURRENT_REV_BUTTON_BRAKE_CENTER ||
+				config.ctrl_type == ADC_CTRL_TYPE_CURRENT_NOREV_BRAKE_CENTER ||
+				config.ctrl_type == ADC_CTRL_TYPE_CURRENT_NOREV_BRAKE_BUTTON ||
+				config.ctrl_type == ADC_CTRL_TYPE_CURRENT_NOREV_BRAKE_ADC ||
+				config.ctrl_type == ADC_CTRL_TYPE_CURRENT_REV_BUTTON_BRAKE_ADC) {
+			if (config.coast_brake_level > 0.005 && fabsf(was_coast_brake ? pwr : pwr_last) < 0.01) {
+				pwr = -config.coast_brake_level;
+				coast_brake = true;
+			}
+		}
+
+		was_coast_brake = coast_brake;
+
 		// Apply ramping
 		static systime_t last_time = 0;
 		static float pwr_ramp = 0.0;
 		float ramp_time = fabsf(pwr) > fabsf(pwr_ramp) ? config.ramp_time_pos : config.ramp_time_neg;
+
+		if (coast_brake) {
+			ramp_time = config.coast_brake_ramp_time;
+		}
 
 		if (ramp_time > 0.01) {
 			const float ramp_step = (float)ST2MS(chVTTimeElapsedSinceX(last_time)) / (ramp_time * 1000.0);
@@ -396,6 +455,8 @@ static THD_FUNCTION(adc_thread, arg) {
 			last_time = chVTGetSystemTimeX();
 			pwr = pwr_ramp;
 		}
+
+		pwr_last = pwr;
 
 		float current_rel = 0.0;
 		bool current_mode = false;
@@ -487,6 +548,10 @@ static THD_FUNCTION(adc_thread, arg) {
 			continue;
 		}
 
+		if (!range_ok) {
+			mc_interface_fault_stop(FAULT_CODE_THROTTLE_RANGE, false, false);
+		}
+
 		// If safe start is enabled and the output has not been zero for long enough
 		if ((ms_without_power < MIN_MS_WITHOUT_POWER && config.safe_start) || !range_ok) {
 			static int pulses_without_power_before = 0;
@@ -519,7 +584,7 @@ static THD_FUNCTION(adc_thread, arg) {
 
 		// Filter RPM to avoid glitches
 		static float rpm_filtered = 0.0;
-		UTILS_LP_MOVING_AVG_APPROX(rpm_filtered, mc_interface_get_rpm(), RPM_FILTER_SAMPLES);
+		ema_step(&rpm_filtered, mc_interface_get_rpm(), ema_alpha_samples(RPM_FILTER_SAMPLES));
 
 		if (current_mode && cc_button && fabsf(pwr) < 0.001) {
 			static float pid_rpm = 0.0;

@@ -27,6 +27,7 @@
 #include "stm32f4xx_conf.h"
 #include "hw.h"
 #include "terminal.h"
+#include "ema.h"
 #include "utils_math.h"
 #include "utils_sys.h"
 #include "ch.h"
@@ -50,6 +51,7 @@
 
 // Macros
 #define DIR_MULT		(motor_now()->m_conf.m_invert_direction ? -1.0 : 1.0)
+#define INPUT_VOLTAGE_CUTOFF_HZ	45.0
 
 // Global variables
 volatile uint16_t ADC_Value[HW_ADC_CHANNELS + HW_ADC_CHANNELS_EXTRA];
@@ -260,6 +262,15 @@ void mc_interface_init(bool reset_conf) {
 	default:
 		break;
 	}
+
+	// Seed the filters from live reading so consumers don't see them slowly
+	// converge from 0 after boot.
+	m_motor_1.m_input_voltage_filtered = GET_INPUT_VOLTAGE();
+	m_motor_1.m_input_voltage_filtered_slower = m_motor_1.m_input_voltage_filtered;
+#ifdef HW_HAS_DUAL_MOTORS
+	m_motor_2.m_input_voltage_filtered = m_motor_1.m_input_voltage_filtered;
+	m_motor_2.m_input_voltage_filtered_slower = m_motor_1.m_input_voltage_filtered;
+#endif
 
 	bms_init((bms_config*)&m_motor_1.m_conf.bms);
 }
@@ -518,6 +529,7 @@ const char* mc_interface_fault_to_string(mc_fault_code fault) {
 	case FAULT_CODE_OVERSPEED: return "FAULT_CODE_OVERSPEED";
 	case FAULT_CODE_UNDERSPEED: return "FAULT_CODE_UNDERSPEED";
 	case FAULT_CODE_ABS_OVERSPEED: return "FAULT_CODE_ABS_OVERSPEED";
+	case FAULT_CODE_THROTTLE_RANGE: return "FAULT_CODE_THROTTLE_RANGE";
 	}
 
 	return "Unknown fault";
@@ -1675,25 +1687,25 @@ setup_values mc_interface_get_setup_values(void) {
 
 	for (int i = 0;i < CAN_STATUS_MSGS_TO_STORE;i++) {
 		can_status_msg *msg = comm_can_get_status_msg_index(i);
-		if (msg->id >= 0 && UTILS_AGE_S(msg->rx_time) < 0.1) {
+		if (msg->id >= 0 && UTILS_AGE_S(msg->rx_time) < 1.0) {
 			val.current_tot += msg->current;
 			val.num_vescs++;
 		}
 
 		can_status_msg_2 *msg2 = comm_can_get_status_msg_2_index(i);
-		if (msg2->id >= 0 && UTILS_AGE_S(msg2->rx_time) < 0.1) {
+		if (msg2->id >= 0 && UTILS_AGE_S(msg2->rx_time) < 1.0) {
 			val.ah_tot += msg2->amp_hours;
 			val.ah_charge_tot += msg2->amp_hours_charged;
 		}
 
 		can_status_msg_3 *msg3 = comm_can_get_status_msg_3_index(i);
-		if (msg3->id >= 0 && UTILS_AGE_S(msg3->rx_time) < 0.1) {
+		if (msg3->id >= 0 && UTILS_AGE_S(msg3->rx_time) < 1.0) {
 			val.wh_tot += msg3->watt_hours;
 			val.wh_charge_tot += msg3->watt_hours_charged;
 		}
 
 		can_status_msg_4 *msg4 = comm_can_get_status_msg_4_index(i);
-		if (msg4->id >= 0 && UTILS_AGE_S(msg4->rx_time) < 0.1) {
+		if (msg4->id >= 0 && UTILS_AGE_S(msg4->rx_time) < 1.0) {
 			val.current_in_tot += msg4->current_in;
 		}
 	}
@@ -1862,6 +1874,12 @@ void mc_interface_set_fault_info(const char *str, int argn, float arg0, float ar
 }
 
 void mc_interface_fault_stop(mc_fault_code fault, bool is_second_motor, bool is_isr) {
+	// Interrupts can raise faults before mc_interface_init() starts the fault stop
+	// thread (e.g. the PVD early in boot), when there is no motor to stop yet
+	if (!fault_stop_tp) {
+		return;
+	}
+
 	m_fault_data.fault_code = fault;
 	m_fault_data.is_second_motor = is_second_motor;
 
@@ -1892,7 +1910,7 @@ __attribute__((aligned(16))) void mc_interface_mc_timer_isr(bool is_second_motor
 
 	mc_configuration *conf_now = (mc_configuration*)&motor->m_conf;
 	const float input_voltage = GET_INPUT_VOLTAGE();
-	UTILS_LP_FAST(motor->m_input_voltage_filtered, input_voltage, 0.02);
+	ema_step(&motor->m_input_voltage_filtered, input_voltage, ema_alpha(INPUT_VOLTAGE_CUTOFF_HZ, dt));
 
 	FOC_PROFILE_LINE_FINE()
 
@@ -1955,7 +1973,7 @@ __attribute__((aligned(16))) void mc_interface_mc_timer_isr(bool is_second_motor
 	FOC_PROFILE_LINE_FINE()
 
 	// Additional input current filter for the mapped current limit
-	UTILS_LP_FAST(motor->m_i_in_filter, current_in_filtered, motor->m_conf.l_in_current_map_filter);
+	ema_step(&motor->m_i_in_filter, current_in_filtered, motor->m_conf.l_in_current_map_filter);
 
 	if (state == MC_STATE_RUNNING) {
 		motor->m_cycles_running++;
@@ -2263,9 +2281,9 @@ static void update_override_limits(volatile motor_if_state_t *motor, volatile mc
 	const float duty_now_abs = fabsf(mc_interface_get_duty_cycle_now());
 
 #ifdef HW_HAS_DUAL_PARALLEL
-	UTILS_LP_FAST(motor->m_temp_fet, fmaxf(NTC_TEMP(ADC_IND_TEMP_MOS), NTC_TEMP(ADC_IND_TEMP_MOS_M2)), 0.1);
+	motor->m_temp_fet = ema_next(motor->m_temp_fet, fmaxf(NTC_TEMP(ADC_IND_TEMP_MOS), NTC_TEMP(ADC_IND_TEMP_MOS_M2)), 0.1);
 #else
-	UTILS_LP_FAST(motor->m_temp_fet, NTC_TEMP(is_motor_1 ? ADC_IND_TEMP_MOS : ADC_IND_TEMP_MOS_M2), 0.1);
+	motor->m_temp_fet = ema_next(motor->m_temp_fet, NTC_TEMP(is_motor_1 ? ADC_IND_TEMP_MOS : ADC_IND_TEMP_MOS_M2), 0.1);
 #endif
 
 	float temp_motor = 0.0;
@@ -2328,10 +2346,10 @@ static void update_override_limits(volatile motor_if_state_t *motor, volatile mc
 		temp_motor = -100.0;
 	}
 
-	UTILS_LP_FAST(motor->m_temp_motor, temp_motor, MOTOR_TEMP_LPF);
+	motor->m_temp_motor = ema_next(motor->m_temp_motor, temp_motor, MOTOR_TEMP_LPF);
 
 #ifdef HW_HAS_GATE_DRIVER_SUPPLY_MONITOR
-	UTILS_LP_FAST(motor->m_gate_driver_voltage, GET_GATE_DRIVER_SUPPLY_VOLTAGE(), 0.01);
+	motor->m_gate_driver_voltage = ema_next(motor->m_gate_driver_voltage, GET_GATE_DRIVER_SUPPLY_VOLTAGE(), 0.01);
 #endif
 
 	const float l_current_min_tmp = conf->l_current_min * conf->l_current_min_scale;
@@ -2447,8 +2465,7 @@ static void update_override_limits(volatile motor_if_state_t *motor, volatile mc
 	if ((conf->l_additional_faults & (1 << 2)) && rpm_slow < conf->l_min_erpm) {
 		mc_interface_fault_stop(FAULT_CODE_UNDERSPEED, !is_motor_1, false);
 	}
-	if ((conf->l_additional_faults & (1 << 3)) &&
-			fabsf(rpm_slow) > fabsf(utils_max_abs(conf->l_min_erpm, conf->l_max_erpm))) {
+	if ((conf->l_additional_faults & (1 << 3)) && fabsf(rpm_slow) > fabsf(conf->l_erpm_abs_overspeed)) {
 		mc_interface_fault_stop(FAULT_CODE_ABS_OVERSPEED, !is_motor_1, false);
 	}
 
@@ -2470,26 +2487,29 @@ static void update_override_limits(volatile motor_if_state_t *motor, volatile mc
 
 	// Input current limits
 
+	const float l_in_current_min_tmp = conf->l_in_current_min * conf->l_in_current_min_scale;
+	const float l_in_current_max_tmp = conf->l_in_current_max * conf->l_in_current_max_scale;
+
 	// Battery cutoff
 	float lo_in_max_batt = 0.0;
 	if (v_in > (conf->l_battery_cut_start - 0.1)) {
-		lo_in_max_batt = conf->l_in_current_max;
+		lo_in_max_batt = l_in_current_max_tmp;
 	} else if (v_in < (conf->l_battery_cut_end + 0.1)) {
 		lo_in_max_batt = 0.0;
 	} else {
 		lo_in_max_batt = utils_map(v_in, conf->l_battery_cut_start,
-				conf->l_battery_cut_end, conf->l_in_current_max, 0.0);
+				conf->l_battery_cut_end, l_in_current_max_tmp, 0.0);
 	}
 
 	// Regen overvoltage cutoff
 	float lo_in_min_batt = 0.0;
 	if (v_in < (conf->l_battery_regen_cut_start + 0.1)) {
-		lo_in_min_batt = conf->l_in_current_min;
+		lo_in_min_batt = l_in_current_min_tmp;
 	} else if (v_in > (conf->l_battery_regen_cut_end - 0.1)) {
 		lo_in_min_batt = 0.0;
 	} else {
 		lo_in_min_batt = utils_map(v_in, conf->l_battery_regen_cut_start,
-				conf->l_battery_regen_cut_end, conf->l_in_current_min, 0.0);
+				conf->l_battery_regen_cut_end, l_in_current_min_tmp, 0.0);
 	}
 
 	// Wattage limits
@@ -2500,10 +2520,10 @@ static void update_override_limits(volatile motor_if_state_t *motor, volatile mc
 	float lo_in_min = utils_min_abs(lo_in_min_watt, lo_in_min_batt);
 
 	// BMS limits
-	bms_update_limits(&lo_in_min,  &lo_in_max, conf->l_in_current_min, conf->l_in_current_max);
+	bms_update_limits(&lo_in_min,  &lo_in_max, l_in_current_min_tmp, l_in_current_max_tmp, (bms_config*)&conf->bms);
 
-	conf->lo_in_current_max = utils_min_abs(conf->l_in_current_max, lo_in_max);
-	conf->lo_in_current_min = utils_min_abs(conf->l_in_current_min, lo_in_min);
+	conf->lo_in_current_max = utils_min_abs(l_in_current_max_tmp, lo_in_max);
+	conf->lo_in_current_min = utils_min_abs(l_in_current_min_tmp, lo_in_min);
 
 	// Limit iq based on the input current. The input current depends on id and iq combined, but id is determined
 	// from iq based on MTPA and field weakening, which makes it tricky to limit them together in the fast
@@ -2563,7 +2583,7 @@ static void run_timer_tasks(volatile motor_if_state_t *motor) {
 		// Run the filter faster in the beginning to avoid convergence latency at boot
 		voltage_fc = 0.01;
 	}
-	UTILS_LP_FAST(motor->m_input_voltage_filtered_slower, motor->m_input_voltage_filtered, voltage_fc);
+	motor->m_input_voltage_filtered_slower = ema_next(motor->m_input_voltage_filtered_slower, motor->m_input_voltage_filtered, voltage_fc);
 
 	// Update backup data (for motor 1 only)
 	if (is_motor_1) {
@@ -2727,9 +2747,9 @@ static void run_timer_tasks(volatile motor_if_state_t *motor) {
 		motor->m_motor_current_unbalance = mc_interface_get_abs_motor_current_unbalance();
 
 		if (fabsf(motor->m_motor_current_unbalance) > fabsf(MCCONF_MAX_CURRENT_UNBALANCE)) {
-			UTILS_LP_FAST(motor->m_motor_current_unbalance_error_rate, 1.0, (1 / 1000.0));
+			motor->m_motor_current_unbalance_error_rate = ema_next(motor->m_motor_current_unbalance_error_rate, 1.0, (1 / 1000.0));
 		} else {
-			UTILS_LP_FAST(motor->m_motor_current_unbalance_error_rate, 0.0, (1 / 1000.0));
+			motor->m_motor_current_unbalance_error_rate = ema_next(motor->m_motor_current_unbalance_error_rate, 0.0, (1 / 1000.0));
 		}
 
 		if (motor->m_motor_current_unbalance_error_rate > MCCONF_MAX_CURRENT_UNBALANCE_RATE) {

@@ -67,12 +67,7 @@ static void exti_gpio_dispatch(void) {
 		encoder_pin_isr();
 		EXTI_ClearITPendingBit(HW_ENC_EXTI_LINE);
 	}
-#ifdef IMU_DRDY_GPIO
-	if (EXTI_GetITStatus(IMU_DRDY_EXTI_LINE) != RESET) {
-		EXTI_ClearITPendingBit(IMU_DRDY_EXTI_LINE);
-		drdy_signal_isr();
-	}
-#endif
+	drdy_exti_dispatch();
 }
 
 CH_IRQ_HANDLER(EXTI9_5_IRQHandler) {
@@ -107,6 +102,8 @@ CH_IRQ_HANDLER(TIM2_IRQHandler) {
 }
 
 CH_IRQ_HANDLER(PVD_IRQHandler) {
+	CH_IRQ_PROLOGUE();
+
 	if (EXTI_GetITStatus(EXTI_Line16) != RESET) {
 		// Log the fault. Supply voltage dropped below 2.9V,
 		// could corrupt an ongoing flash programming
@@ -124,6 +121,8 @@ CH_IRQ_HANDLER(PVD_IRQHandler) {
 		EXTI_ClearITPendingBit(EXTI_Line16);
 		EXTI_ClearFlag(EXTI_Line16);
 	}
+
+	CH_IRQ_EPILOGUE();
 }
 
 CH_IRQ_HANDLER(NMI_Handler) {
