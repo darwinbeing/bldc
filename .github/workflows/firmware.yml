@@ -18,14 +18,20 @@ on:
         required: true
         default: true
         type: boolean
+      release:
+        description: "Trigger VESC Tool CreateRelease when done"
+        required: false
+        default: true
+        type: boolean
+
+env:
+  # Toolchain for firmware refs that predate upstream's flake.nix
+  # (release_6_06 and older). Refs with a flake use the toolchain it pins.
+  LEGACY_GCC: '7-2018-q2'
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        gcc: ['7-2018-q2']
-        # gcc: ['10-2020-q4', 'latest']
     steps:
       - name: Version2Ref
         run: |
@@ -41,21 +47,57 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ env.FW_REF }}
-      - name: Checkout Patch Script
+      - name: Checkout Build Scripts
         uses: actions/checkout@v4
         with:
-          ref: ci
+          # Same commit as this workflow file, so scripts and workflow match.
+          ref: ${{ github.sha }}
           path: _scripts
           sparse-checkout: .github/scripts
           sparse-checkout-cone-mode: false
-      - name: Apply Patch
+      - name: Detect Build System
+        id: detect
+        run: |
+          if [[ -f flake.nix && -f pkgs/bldc.nix ]]; then
+            echo "nix=true" >> "$GITHUB_OUTPUT"
+            echo "Building ${FW_REF} with Nix (flake.nix found)"
+          else
+            echo "nix=false" >> "$GITHUB_OUTPUT"
+            echo "Building ${FW_REF} with make + GCC ${LEGACY_GCC} (no flake.nix)"
+          fi
+        shell: bash
+
+      # Nix: refs that ship flake.nix (master since "Version 8").
+      # patch_makefile.py is applied inside this build (postPatch in
+      # firmware.nix), i.e. before compiling; the "(make)" steps below are
+      # skipped on this path.
+      - name: Install Nix
+        if: steps.detect.outputs.nix == 'true'
+        uses: cachix/install-nix-action@v31
+      - name: Create Firmware Package (Nix)
+        if: steps.detect.outputs.nix == 'true'
+        run: |
+          nix build -L --impure \
+            -f _scripts/.github/scripts/firmware.nix \
+            --argstr src "$PWD" \
+            --argstr branch "$FW_REF"
+          mkdir -p package
+          cp -rL result/. package/
+          chmod -R u+w package
+        shell: bash
+
+      # Legacy: release branches without flake.nix.
+      - name: Apply Patch (make)
+        if: steps.detect.outputs.nix != 'true'
         run: python3 _scripts/.github/scripts/patch_makefile.py
         shell: bash
-      - name: Install GNU Arm Embedded Toolchain - ${{ matrix.gcc }}
+      - name: Install GNU Arm Embedded Toolchain - ${{ env.LEGACY_GCC }} (make)
+        if: steps.detect.outputs.nix != 'true'
         uses: carlosperate/arm-none-eabi-gcc-action@v1
         with:
-          release: ${{ matrix.gcc }}
-      - name: Create Firmware Package
+          release: ${{ env.LEGACY_GCC }}
+      - name: Create Firmware Package (make)
+        if: steps.detect.outputs.nix != 'true'
         run: |
           echo "Building Firmware"
           if [[ "${{ inputs.vt_ver }}" == "3.01" ]]; then
@@ -63,16 +105,22 @@ jobs:
               mkdir -p package
               find build_all -mindepth 1 -type d -exec cp -r {} package \;
           else
-              make all_fw_package
+              # The patch above leaves Makefile modified, which would make
+              # tools.mk append "-dirty" to the embedded commit hash. It only
+              # changes build-dir cleanup, not the firmware, so drop the label.
+              make all_fw_package GIT_DIRTY_LABEL=
           fi
-          echo "Copy CHANGELOG"
-          cp -v CHANGELOG* package
+        shell: bash
+
+      - name: Copy CHANGELOG
+        run: cp -v CHANGELOG* package
       - name: Upload Firmware Artifact
         uses: actions/upload-artifact@v4
         with:
           name: firmware-${{ inputs.fw_ver }}
           path: package
       - name: Invoke workflow
+        if: inputs.release
         uses: benc-uk/workflow-dispatch@v1
         with:
           workflow: CreateRelease
