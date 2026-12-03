@@ -72,6 +72,14 @@ __attribute__((section(".text2"))) void conf_general_init(void) {
 		VirtAddVarTab[ind++] = EEPROM_BASE_MCCONF + i;
 	}
 
+#ifdef HW_HAS_DUAL_MOTORS
+	// The configuration of the second motor also has to survive page swaps. NB_OF_VAR already
+	// reserves room for it.
+	for (unsigned int i = 0;i < (sizeof(mc_configuration) / 2);i++) {
+		VirtAddVarTab[ind++] = EEPROM_BASE_MCCONF_2 + i;
+	}
+#endif
+
 	for (unsigned int i = 0;i < (sizeof(app_configuration) / 2);i++) {
 		VirtAddVarTab[ind++] = EEPROM_BASE_APPCONF + i;
 	}
@@ -1685,11 +1693,12 @@ static void measure_flux_linkage_task(void *arg) {
 
 	if (undriven_samples > 60) {
 		args->linkage = linkage_undriven;
-		if (args->linkage <= 0.0){
-			args->result = false;
-		}
 	} else {
 		args->linkage = linkage;
+	}
+
+	if (args->linkage <= 0.0) {
+		args->result = false;
 	}
 }
 
@@ -1926,12 +1935,11 @@ int conf_general_detect_apply_all_foc(float max_power_loss,
 
 	if (lambda_undriven_samples > 60) {
 		lambda = lambda_undriven;
-		if (lambda <= 0.0){
-			res = false;
-		}
 	}
 
-	res = true;
+	if (lambda <= 0.0) {
+		res = false;
+	}
 
 #ifdef HW_HAS_DUAL_MOTORS
 	worker_wait();
