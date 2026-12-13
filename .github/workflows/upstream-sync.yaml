@@ -2,7 +2,9 @@ name: 'Scheduled Jobs: Upstream Sync'
 
 on:
   schedule:
-    - cron: 0 0 * * *
+    # Off the top of the hour: GitHub delays, and under load drops,
+    # scheduled runs queued at :00 (0 0 * * * ran 1-3h late, some days not at all).
+    - cron: '23 3 * * *'
 
   workflow_dispatch:  # click the button on Github repo!
     inputs:
