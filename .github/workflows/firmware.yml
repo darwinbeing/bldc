@@ -18,11 +18,6 @@ on:
         required: true
         default: true
         type: boolean
-      release:
-        description: "Trigger VESC Tool CreateRelease when done"
-        required: false
-        default: true
-        type: boolean
 
 env:
   # Toolchain for firmware refs that predate upstream's flake.nix
@@ -119,11 +114,3 @@ jobs:
         with:
           name: firmware-${{ inputs.fw_ver }}
           path: package
-      - name: Invoke workflow
-        if: inputs.release
-        uses: benc-uk/workflow-dispatch@v1
-        with:
-          workflow: CreateRelease
-          token: ${{ secrets.PAT }}
-          repo: darwinbeing/vesc_tool
-          inputs: '{ "vt_ver": "${{ inputs.vt_ver }}", "fw_ver": "${{ inputs.fw_ver }}", "prerelease": "${{ inputs.prerelease }}" }'
