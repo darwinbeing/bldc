@@ -45,17 +45,25 @@ jobs:
             echo "FW_REF=${{ env.DEFAULT_FW_VER }}" >> $GITHUB_ENV
           fi
         shell: bash
+      # Push with the PAT, not GITHUB_TOKEN: GITHUB_TOKEN cannot push commits
+      # that touch .github/workflows/, so every sync failed once upstream added
+      # nix.yml (2026-08-24), until the schedule was disabled for inactivity.
+      # The PAT needs the `workflow` scope (classic) or Contents + Workflows
+      # read/write (fine-grained).
       - name: Clone Repository
         uses: actions/checkout@v4
         with:
           ref: ${{ env.FW_REF }}
+          # checkout saves this token as an auth header that git sends ahead of
+          # the credentials in the sync action's remote URL, so it must be the
+          # PAT too.
+          token: ${{ secrets.PAT }}
       - name: Sync upstream changes
         id: sync
         uses: aormsby/Fork-Sync-With-Upstream-action@v3.4.1
         with:
           target_sync_branch: ${{ env.FW_REF }}
-          # REQUIRED 'target_repo_token' exactly like this!
-          target_repo_token: ${{ secrets.GITHUB_TOKEN }}
+          target_repo_token: ${{ secrets.PAT }}
           upstream_sync_branch: ${{ env.FW_REF }}
           upstream_sync_repo: vedderb/bldc
           # upstream_repo_access_token: ${{ secrets.UPSTREAM_REPO_SECRET }}
